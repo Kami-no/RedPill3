@@ -48,8 +48,9 @@
 #define TOPSTART_DEFAULT_BOOLEAN TRUE
 #define MAINONLY_DEFAULT @"NO"
 #define MAINONLY_DEFAULT_BOOLEAN FALSE
-#define SPOON_DEFAULT @"NO"
-#define SPOON_DEFAULT_BOOLEAN FALSE
+// (SPOON_DEFAULT / SPOON_DEFAULT_BOOLEAN removed 2026-12-08:
+// dead macros — spoon state is ephemeral and the key is no longer
+// registered; only SPOON_KEY is used.)
 
 // Notification to send the main object
 #define PREFS_NOTIFICATION @"PreferencesChanged"

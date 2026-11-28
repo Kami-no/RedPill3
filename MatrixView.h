@@ -15,28 +15,32 @@
 //
 // You should have received a copy of the GNU General Public License
 // along with this program; if not, write to the Free Software
-// Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA 02111-1307  USA
+// Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
 // or visit <URL:http://www.fsf.org/>
 
 #import <ScreenSaver/ScreenSaver.h>
-#import <OpenGL/gl.h>
-#import <OpenGL/glu.h>
-#import "MatrixOpenGLView.h"
 #import "MatrixStripParams.h"
 #import "MatrixStrip.h"
-#import "MatrixTexture.h"
-#import "MatrixPrefsWindow.h"
-#import "GLUtils.h"
+#import "MatrixPrefsWindow.h"   // MATRIX_*_KEY preference keys
+#import "GLUtils.h"             // LogError
+// The Metal host view + glyph atlas — this class's live rendering path.
+#import "MatrixMetalView.h"
+#import "MetalGlyphTexture.h"
 
 // This is the main control object for the screensaver.
 // It inherits from and implements the ScreenSaverView API.
-@interface MatrixView : ScreenSaverView 
+//
+// Rendering is Metal: MatrixMetalView (an MTKView subclass) hosts the frame,
+// MetalRenderEngine draws, MetalGlyphTexture supplies the glyph atlas.
+@interface MatrixView : ScreenSaverView
 {
-   // The NSOpenGLView subclass where we draw the graphics
-   MatrixOpenGLView *glview;
-   
-   // Flag to indicate GL has been initialized
-   BOOL didGLinit;
+   // The MTKView subclass where we draw the graphics (Metal).  Real frame —
+   // NOT NSZeroRect: an MTKView zero frame yields zero-size drawables
+   // forever (nextDrawable would return nil permanently).
+   MatrixMetalView *metalView;
+
+   // Flag to indicate Metal rendering has been initialized (lazy, first drawRect)
+   BOOL didMetalInit;
 
    // Flag indicating whether this screensaver process is drawing on the main screen,
    // or on a second monitor
@@ -45,15 +49,16 @@
    BOOL mainScreenOnly;
    // and for whether we're running in the preview box
    BOOL isPreview;
-   
+
    // The screen aspect ratio, stored and used to compute the ranges of X and Y allowed at given depth
-   GLfloat aspectRatio;
+   float aspectRatio;
 
-   GLfloat x;
-   GLfloat y;
+   float x;
+   float y;
 
-   // The texture containing the glyphs
-   MatrixTexture *matrixGlyphs;
+   // The glyph atlas (Metal): Glyphs.png decoded via MatrixTexture.loadBitmap:,
+   // uploaded as RGBA8Unorm with alpha = intensity.
+   MetalGlyphTexture *matrixGlyphs;
 
    // Array of strips of Matrix
    NSMutableArray *matrixStrips;
@@ -68,12 +73,19 @@
 // Handle a change of preferences/configuration
 - (void)loadDefaults:(NSNotification *)n;
 
-// Method to initialize OpenGL
-- (void)initGL;
+// Which screen this saver is on (drives the "main screen only" blanking).
+// Pure function of the frame origin + preview flag over the NSScreen
+// enumeration — a CLASS method so it is testable without instantiating a
+// ScreenSaverView (the test suite runs headless).  Both the init and the
+// NSApplicationDidChangeScreenParametersNotification observer route
+// through it, so a display configuration change (plug/unplug, rearrange,
+// resolution switch) re-evaluates isMainScreen instead of leaving the
+// init-time answer stale.  Preview is always "main" (it renders in the
+// prefs pane); an origin no screen contains falls back to main (odd
+// geometry — the documented historical behavior).
++ (BOOL)isMainScreenForOrigin:(NSPoint)origin isPreview:(BOOL)isPreview;
 
-// Method to set up viewport and projection
-- (void)resizeGL:(int)width :(int)height;
-
-// Method to actually draw stuff on the screen
-- (void)drawGL;
+// The Metal setup/draw helpers (initMetal / resizeMetal: / drawMetal) plus
+// the per-frame renderStrips: helper are PRIVATE (a class extension in
+// MatrixView.m) — internal helpers with no external callers.
 @end

@@ -19,14 +19,13 @@
 // or visit <URL:http://www.fsf.org/>
 
 #import <Foundation/Foundation.h>
-#import <OpenGL/gl.h>
 
-// This file contains a handy GL error checking function adapted from 
-// the one found in the Apple OpenGL sample code.
+// The GL error helpers (CheckGLError, get_gl_error_name)
+// are gone with the OpenGL path.  LogError stays — it is the rate-limited
+// general error logger used on every failure path in the Metal codebase.
 
-// Note that __private_extern__ protects CheckGLError from conflicting
-// with other screen saver modules, preference panes, frameworks,
-// and other bundles that get loaded into the System Preferences
-// application, and which have quite likely used the same function.
-__private_extern__ void CheckGLError(const char *func, const char *note);
+// Note that __private_extern__ protects LogError from conflicting with other
+// screen saver modules, preference panes, frameworks, and other bundles that
+// get loaded into the System Preferences application, and which have quite
+// likely used the same function.
 __private_extern__ void LogError(const char *func, const char *note);

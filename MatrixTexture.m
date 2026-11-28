@@ -20,52 +20,42 @@
 
 #import "MatrixTexture.h"
 
-@interface MatrixTexture (InternalMethods)
-- (BOOL)loadBitmap:(NSString *)filename;
-@end
+// loadBitmap: is declared in the header — MetalGlyphTexture shares the
+// one decode.
 
-@implementation MatrixTexture : NSObject
+@implementation MatrixTexture
 
-void myxor(char *, size_t);
-
--(instancetype)init
+// Sole initializer (view-free): MetalGlyphTexture loads the bitmap CPU-side
+// with this.
+- (instancetype)init
 {
-  self = [self init];
-  return self;
-}
-
-// Initializer needs to know what GL view the texture will be used in.
-- (instancetype)initWithNSOpenGLView:(NSOpenGLView *)someview
-{
-   if (self = [super init]) {
-      glview = someview;
-      fileWasLoaded = FALSE;
-   }
-   if (glview == nil) {
-      LogError("initWithNSOpenGLView", "initWithNSOpenGLView was passed a nil NSOpenGLView. This should not happen.");
-   }
-   return self;
+   return [super init];
 }
 
 - (void) dealloc
 {
-   // Unload the OpenGL texture and deallocate our memory
-   [[glview openGLContext] makeCurrentContext];
-   if (texture != 0) {
-      glDeleteTextures(1, &texture);
-      CheckGLError("dealloc","glDeleteTextures");
-   }
+   // Free CPU-side memory only.
    if (data) { free(data); }
-}
-
-- (GLuint) GLtexture
-{
-   return texture;
 }
 
 - (BOOL) fileLoaded
 {
    return fileWasLoaded;
+}
+
+- (NSUInteger) rowBytes
+{
+   return rowBytes;
+}
+
+- (char *) data
+{
+   return data;
+}
+
+- (NSSize) size
+{
+   return size;
 }
 
 // Load bitmap data from a file.
@@ -83,28 +73,23 @@ void myxor(char *, size_t);
       return FALSE;
    }
 
-   // Work out format
+   // Validate the bitmap format: only 24-bit RGB and RGBA are supported.
    depth = [img samplesPerPixel];
    rowsize = [img bytesPerRow];
-   if(depth == 3) {
-      // 24 bit RGB
-      format = GL_RGB;
-   } else if(depth == 4) {
-      // 24 bit RGB plus alpha
-      format = GL_RGBA;
-   } else {
+   if(depth != 3 && depth != 4) {
       LogError("loadBitmap", "unrecognized bitmap format.");
       return FALSE;
    }
    size.width = [img pixelsWide];
    size.height = [img pixelsHigh];
-   // Allocate space for the GL bitmap data
+   // Allocate space for the bitmap data
+   free(data);
    data = calloc(rowsize * size.height, 1);
    if (data == NULL) {
       LogError("loadBitmap", "failed to allocate space for the bitmap.");
       return FALSE;
    }
-   // Copy the image into the GL bitmap, 
+   // Copy the image into the bitmap,
    // flipping the rows top to bottom
    imgdata = [img bitmapData];
    destrow = 0;
@@ -112,49 +97,8 @@ void myxor(char *, size_t);
       // Copy the entire row in one shot
       memcpy(data + (destrow * rowsize), imgdata + (row * rowsize), rowsize );
    }
+   rowBytes = rowsize;
    fileWasLoaded = TRUE;
-   return TRUE;
-}
-
-// Load bitmap data from a file, using the above method, then create an OpenGL texture from it.
-- (BOOL)loadFromFile:(NSString *)filename
-{
-NSString *filespec;
-
-   // Work out full path to image file
-   filespec = [NSString stringWithFormat:@"%@/%@",
-   [[NSBundle bundleForClass:[self class]] resourcePath ], filename ];
-   // See if it exists
-   NSFileManager *fileman = [NSFileManager defaultManager];
-   if (![fileman fileExistsAtPath:filespec]) {
-      return FALSE;
-   }
-   if (![self loadBitmap:filespec]) {
-      LogError("loadFromFile", "loadFromFile failed to load bitmap.");
-      return FALSE;
-   }
-   if (format != GL_RGB) {
-      LogError("loadFromFile", "Warning: Bitmaps not RGB!");
-   }
-   // Now create an OpenGL texture
-   [[glview openGLContext] makeCurrentContext];
-   if (texture == 0) {
-      // Find free texture slot
-      glGenTextures(1, &texture);
-      CheckGLError("loadFromFile","glGenTextures");
-   }
-   glBindTexture(GL_TEXTURE_2D, texture);
-   CheckGLError("loadFromFile","glBindTexture");
-   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-   CheckGLError("loadFromFile","glTexParameteri");
-   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-   CheckGLError("loadFromFile","glTexParameteri"); 
-   // Define the texture from the bitmap data
-   // We want an INTENSITY texture where alpha = intensity of pixel
-   // as we're modulating quads into letters of whatever color
-   // and the source image is colored letters on black
-   glTexImage2D(GL_TEXTURE_2D, 0, GL_INTENSITY, (GLsizei) size.width, (GLsizei) size.height, 0, format, GL_UNSIGNED_BYTE, data);
-   CheckGLError("loadFromFile","glTexImage2D");
    return TRUE;
 }
 

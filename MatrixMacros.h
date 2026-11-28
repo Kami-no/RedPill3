@@ -49,3 +49,11 @@
 
 // Cell spacing in strips is multiplied by this, to pull them apart a bit
 #define QUAD_SQUISH_FACTOR 1.02
+
+// Edge length of one glyph cell within the 256x256 texture, as a fraction.
+// The atlas is an 8x8 grid of 32x32 cells; one cell edge is 31/256 of the
+// texture (31 px, not 32, to stay inside the cell and avoid sampling the
+// next glyph).  This is the single canonical value shared by MatrixStrip
+// and the Metal reference model (MetalAbstraction), so both produce
+// bit-identical texture coordinates.
+#define GLYPH_TEX_SIZE (31.0/256.0)

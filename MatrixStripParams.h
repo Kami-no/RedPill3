@@ -20,7 +20,7 @@
 
 // The parameters which determine the animation behavior
 struct MatrixStripParams {
-   GLfloat cellSize; // size of the quad containing one glyph
+   float cellSize; // size of the quad containing one glyph
    int maxCellLife; // max lifetime of a living cell
    int numGlyphs; // number of glyphs available in texture
    int cursorChangeProbability; // percentage chance of cursor state change during drawing phase
@@ -28,16 +28,16 @@ struct MatrixStripParams {
    int cursorStaticProbability; // static cells,
    int cursorEmptyProbability; // or empty space
    int framesPerLivingCellChange; // how many 1/30ths of a second for each living cell to change glyph
-   GLfloat cursorSpeed; // speed of cursor fall
-   GLfloat maxDepth; // depth strips start at
-   GLfloat minDepth; // depth at which strips are clipped away
+   float cursorSpeed; // speed of cursor fall
+   float maxDepth; // depth strips start at
+   float minDepth; // depth at which strips are clipped away
    int maxStrips; // how many do we want?
    float spawnChance; // if we don't have enough stuff, what's the probability of adding more stuff
    // this animation frame? Changes to 1.0 after the first strip hits the front...
-   GLfloat driftSpeed; // speed stuff drifts towards us at
-   GLfloat aspectRatio; // we need this to work out when a strip falls off the sides of the visible area
-   GLfloat minStartY; // 1.0 to start at top of screen, 0.0 to start at random point in top half
-   GLfloat fogDensity; // 0 to 0.2, or you won't see anything
-   GLfloat colorCycleSpeed; // color cycling speed
-   GLfloat colorFallSpeed; // rate at which cycling colors fall
+   float driftSpeed; // speed stuff drifts towards us at
+   float aspectRatio; // we need this to work out when a strip falls off the sides of the visible area
+   float minStartY; // 1.0 to start at top of screen, 0.0 to start at random point in top half
+   float fogDensity; // 0 to 0.2, or you won't see anything
+   float colorCycleSpeed; // color cycling speed
+   float colorFallSpeed; // rate at which cycling colors fall
 };

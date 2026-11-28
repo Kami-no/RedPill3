@@ -18,27 +18,41 @@
 // Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
 // or visit <URL:http://www.fsf.org/>
 
-#import <OpenGL/gl.h>
 #import "MatrixStrip.h"
 #import "MatrixView.h"
 #import "MatrixMacros.h"
 
-// Given bottom,left coordinates of a 32x32 square within a 256x256 texture,
-// this is the amount to add to both coordinates to get the top,right pixel
-// of the same texture. It's equal to 31.0 / 256.0.
-#define GLYPH_TEX_SIZE 0.121
+// GLYPH_TEX_SIZE (the glyph-cell edge fraction) lives in MatrixMacros.h
+// as the single canonical value shared with the Metal reference model
+// (exactly 31.0/256.0).
+
+// Safe modulo guard. random() % 0 raises SIGFPE, which the
+// test runner's @try cannot catch and which takes down the whole binary.
+// Degenerate params (all probabilities zero, numGlyphs <= 1, maxCellLife 0)
+// used to hit this; with the guard we fall back to 0, a valid value.
+static int safeRandom(int mod)
+{
+   return (mod > 0) ? (random() % mod) : 0;
+}
 
 @implementation MatrixStrip
 
--(instancetype)init
+- (instancetype)init
 {
-  self = [self init];
-  return self;
+   return [super init];
 }
-- (instancetype) initWithCells:(int)cells x:(GLfloat)x y:(GLfloat)y z:(GLfloat)z params:(struct MatrixStripParams)params;
+
+- (instancetype) initWithCells:(int)cells x:(float)x y:(float)y z:(float)z params:(struct MatrixStripParams)params;
 {
 int c;
 
+   // Reject degenerate strips. malloc(0) returns non-NULL on
+   // macOS, so a zero-cell strip used to "succeed" with zero-size arrays
+   // and then write out of bounds in computeCursor/computeTextureVertices.
+   if (cells < 1) {
+      LogError("initWithCells", "initWithCells was passed cells < 1.");
+      return nil;
+   }
    // Do whatever NSObject needs to do
    self = [super init];
    if (self == nil) {
@@ -46,20 +60,18 @@ int c;
    }
    // So far, so good; now allocate storage
    cellState = malloc(cells * sizeof(int));
+   if (cellState == NULL) { LogError("initwithCells", "Failed to allocate cellState."); return nil; }
    cellContents = malloc(cells * sizeof(int));
+   if (cellContents == NULL) { LogError("initwithCells", "Failed to allocate cellContents."); free(cellState); return nil; }
    // Each cell needs four x,y texture vertex coordinates
-   textureArray = malloc(cells * 4 * 2 * sizeof(GLfloat));
+   textureArray = malloc(cells * 4 * 2 * sizeof(float));
+   if (textureArray == NULL) { LogError("initwithCells", "Failed to allocate textureArray."); free(cellState); free(cellContents); return nil; }
    // and four x,y,z quad vertex coordinates
-   quadArray = malloc(cells * 4 * 3 * sizeof(GLfloat));
+   quadArray = malloc(cells * 4 * 3 * sizeof(float));
+   if (quadArray == NULL) { LogError("initwithCells", "Failed to allocate quadArray."); free(cellState); free(cellContents); free(textureArray); return nil; }
    // and four r,g,b,a color values
-   colorArray = malloc(cells * 4 * 4 * sizeof(GLfloat));
-
-   // Check all those mallocs worked
-   if (cellState == NULL || cellContents == NULL || textureArray == NULL || quadArray == NULL
-      || colorArray == NULL) {
-      LogError("initwithCells", "Failed to allocate memory for strip. Time to buy more memory.");
-      return nil;
-   }
+   colorArray = malloc(cells * 4 * 4 * sizeof(float));
+   if (colorArray == NULL) { LogError("initwithCells", "Failed to allocate colorArray."); free(cellState); free(cellContents); free(textureArray); free(quadArray); return nil; }
    // Record how big we are and where
    stripSize = cells;
    myX = x;
@@ -80,7 +92,7 @@ int c;
       cellState[c] = 0; // Empty
       cellContents[c] = 0; // Space
    }
-   // Create the strip of quads by creating the OpenGL arrays needed to draw it
+   // Create the strip of quads by creating the arrays needed to draw it
    [self computeQuadVertices:cells x:x y:y z:z];
    [self initializeColorVertices:cells];
    [self initializeTextureVertices:cells];
@@ -98,16 +110,31 @@ int c;
 }
 
 // Access method
-- (GLfloat) z
+- (float) z
 {
    return myZ;
 }
+
+// Accessors for MetalRenderEngine and the tests (see header comment).
+// Plain methods returning the existing ivars — bare identifiers
+// below resolve to the ivars, no synthesis and no recursion involved.
+- (int) stripSize { return stripSize; }
+- (float *) quadArray { return quadArray; }
+- (float *) colorArray { return colorArray; }
+- (float *) textureArray { return textureArray; }
+- (int) cursorPos { return cursorPos; }
+- (BOOL) cursorDrawing { return cursorDrawing; }
+- (int) cursorGlyph { return cursorGlyph; }
+- (struct MatrixStripParams) stripParams { return stripParams; }
+- (int) firstVisibleCell { return firstVisibleCell; }
+- (int) lastVisibleCell { return lastVisibleCell; }
 
 // Method to pick a random glyph for the cursor
 - (void) randomizeCursorGlyph
 {
    if (cursorDrawing) {
-      cursorGlyph = 1 + (random() % (stripParams.numGlyphs - 1));
+      // numGlyphs can be <= 1 with degenerate params
+      cursorGlyph = 1 + safeRandom(stripParams.numGlyphs - 1);
    } else {
       cursorGlyph = 0;
    }
@@ -126,42 +153,42 @@ int c;
    if (current == 0) {
       // Cursor is drawing empty space
       // Next state is either draw-live or draw-static
-      cursorState = (random() % (stripParams.cursorLiveProbability + 
-         stripParams.cursorStaticProbability)) < stripParams.cursorLiveProbability ? 
-         (random() % stripParams.maxCellLife) : 1;
+      cursorState = (safeRandom(stripParams.cursorLiveProbability +
+         stripParams.cursorStaticProbability)) < stripParams.cursorLiveProbability ?
+         safeRandom(stripParams.maxCellLife) : 1;
    } else if (current == 1) {
       // Cursor is drawing static cells
       // Next state is either draw-live or draw-empty-space
-      cursorState = (random() % (stripParams.cursorLiveProbability + 
-         stripParams.cursorEmptyProbability)) < stripParams.cursorLiveProbability ? 
-         (random() % stripParams.maxCellLife) : 0;
+      cursorState = (safeRandom(stripParams.cursorLiveProbability +
+         stripParams.cursorEmptyProbability)) < stripParams.cursorLiveProbability ?
+         safeRandom(stripParams.maxCellLife) : 0;
    } else if (current > 1) {
       // Cursor is drawing live cells
       // Next state is either draw-static or draw-empty-space
-      cursorState = (random() % (stripParams.cursorStaticProbability + 
-         stripParams.cursorEmptyProbability)) < stripParams.cursorStaticProbability ? 
+      cursorState = (safeRandom(stripParams.cursorStaticProbability +
+         stripParams.cursorEmptyProbability)) < stripParams.cursorStaticProbability ?
          1 : 0;
    } else {
       // None of the above
       // Pick a state completely at random
-      int x = (random() % (stripParams.cursorStaticProbability +
-         stripParams.cursorEmptyProbability + stripParams.cursorLiveProbability));
+      int x = safeRandom(stripParams.cursorStaticProbability +
+         stripParams.cursorEmptyProbability + stripParams.cursorLiveProbability);
       if (x < stripParams.cursorEmptyProbability) {
          cursorState = 0;
       } else if (x < (stripParams.cursorEmptyProbability + stripParams.cursorStaticProbability)) {
          cursorState = 1;
       } else {
-         cursorState = (random() % stripParams.maxCellLife);
+         cursorState = safeRandom(stripParams.maxCellLife);
       }
    }
 }
 
 // Compute an entire array of quad vertices, given x,y,z of the top left corner
-- (void) computeQuadVertices:(int)cells x:(GLfloat)x y:(GLfloat)y z:(GLfloat)z
+- (void) computeQuadVertices:(int)cells x:(float)x y:(float)y z:(float)z
 {
 int i;
-GLfloat by, size;
-GLfloat minY,maxY;
+float by, size;
+float minY,maxY;
 
 minY = z * TAN_FOV;
 maxY = -minY;
@@ -171,7 +198,7 @@ lastVisibleCell = -1;
    size = stripParams.cellSize;
    for (i = 0; i < cells; i++) {
       // Compute bottom y coord of cell
-      by = y - QUAD_SQUISH_FACTOR * size * (GLfloat) i;
+      by = y - QUAD_SQUISH_FACTOR * size * (float) i;
       // Record the first cell that is at least partially on screen
       if ((by < maxY) && (firstVisibleCell == -1)) {
          firstVisibleCell = i;
@@ -203,6 +230,48 @@ lastVisibleCell = -1;
    }
 }
 
+// Per-frame fast path of computeQuadVertices, used by animateSelfIsComplete.
+// The strip's x and per-cell y never change after init — only z drifts — so
+// this writes ONLY the four z components per cell (BL/BR/TR/TL, the same
+// slots computeQuadVertices fills with the same z) and recomputes the
+// visible range.  by is recomputed with the exact expression computeQuadVertices
+// uses (y = myY, the value the per-frame call used to pass), so the resulting
+// quadArray and first/lastVisibleCell are bit-identical to the full rewrite.
+- (void) refreshQuadVerticesZ:(float)z
+{
+int i;
+float by, size;
+float minY,maxY;
+
+minY = z * TAN_FOV;
+maxY = -minY;
+firstVisibleCell = -1;
+lastVisibleCell = -1;
+
+   size = stripParams.cellSize;
+   for (i = 0; i < stripSize; i++) {
+      // Compute bottom y coord of cell (same expression as computeQuadVertices)
+      by = myY - QUAD_SQUISH_FACTOR * size * (float) i;
+      // Record the first cell that is at least partially on screen
+      if ((by < maxY) && (firstVisibleCell == -1)) {
+         firstVisibleCell = i;
+      }
+      // and the last
+      if (((by + size) < minY) && (lastVisibleCell == -1)) {
+         lastVisibleCell = i-1;
+      }
+      // z components of the four vertices — everything else is constant
+      quadArray[12*i + 2] = z;
+      quadArray[12*i + 5] = z;
+      quadArray[12*i + 8] = z;
+      quadArray[12*i +11] = z;
+   }
+   // Check for case where all cells are above bottom of screen
+   if (lastVisibleCell == -1) {
+      lastVisibleCell = stripSize;
+   }
+}
+
 // Initialize the array of color vertices
 - (void) initializeColorVertices:(int)maxcell
 {
@@ -217,7 +286,7 @@ int i;
 - (void) computeColorVertices
 {
    int i,maxi,c;
-   GLfloat g, gstep, cursorglow;
+   float g, gstep, cursorglow;
 
    c = 0; // To suppress spurious warning
    gstep = stripParams.colorCycleSpeed;
@@ -251,7 +320,7 @@ int i;
       cursorglow = 0.8;
       for (i = maxi; i >= 0 && cursorglow > 0.2; i--) {
       // If there's some cursor-imparted glow left, use it
-         if (colorArray[16*i + 4*c + 1] < cursorglow) {
+         if (colorArray[16*i + 1] < cursorglow) {
             for (c = 0; c < 4; c++) {
                // Some shade of green if cell is not empty
                colorArray[16*i + 4*c + 1] = (cellState[i] == 0) ? 0.0 : cursorglow;
@@ -281,7 +350,7 @@ int i;
 - (void) computeTextureVertices:(int)cellnum
 {
 int ix,iy;
-GLfloat tx,ty;
+float tx,ty;
 int g;
 
    // Get the glyph
@@ -290,8 +359,8 @@ int g;
    ix = (g * 32) % 256;
    iy = 224 - 32 * ((g * 32) / 256) + 1;
    // Convert to floats
-   tx = (GLfloat) ix / 256.0;
-   ty = (GLfloat) iy / 256.0;
+   tx = (float) ix / 256.0;
+   ty = (float) iy / 256.0;
    // Now work out the texture coordinates of the square containing the glyph
    // Bottom left
    textureArray[8*cellnum + 0] = tx;
@@ -308,12 +377,12 @@ int g;
 }
 
 // Compute quad, color and texture vertices for the cursor, bumped up by given offset
-- (void) computeCursor:(int)cell offset:(GLfloat)offset
+- (void) computeCursor:(int)cell offset:(float)offset
 {
 int c;
-GLfloat y,by,x,z;
-GLfloat size;
-GLfloat cc;
+float y,by,x,z;
+float size;
+float cc;
 
    // Color is easy -- bright white at all four corners if drawing, else black
    cc = cursorDrawing ? 1.0 : 0.0;
@@ -329,7 +398,7 @@ GLfloat cc;
    x = quadArray[0];
    y = quadArray[1];
    z = quadArray[2];
-   by = y - QUAD_SQUISH_FACTOR * size * ((GLfloat) cell - offset);
+   by = y - QUAD_SQUISH_FACTOR * size * ((float) cell - offset);
    // Bottom left vertex
    quadArray[12*cell + 0] = x;
    quadArray[12*cell + 1] = by;
@@ -351,72 +420,11 @@ GLfloat cc;
    [self computeTextureVertices:cell];
 }
 
-// Method to issue GL calls to draw the strip
-// After all the work to build the OpenGL arrays, this is really easy
-- (void) drawSelf
-{
-   int i;
-   GLfloat jitter;
-   GLfloat tenths;
-   int lastcell;
-   GLint first;
-   GLsizei count;
-       
-   // Each vertex has 3 coordinates (x,y,z), which are GLfloats; it's a packed array
-   glVertexPointer(3, GL_FLOAT, 0, quadArray);
-   CheckGLError("drawSelf","glVertexPointer");
-   // Each color vertex has 4 floats (RGBA); it's a packed array
-   glColorPointer(4, GL_FLOAT, 0, colorArray);
-   CheckGLError("drawSelf","glColorPointer");
-   // Each texture coordinate has two coordinates (x and y), which are floats; it's a packed array
-   glTexCoordPointer(2, GL_FLOAT, 0, textureArray);
-   CheckGLError("drawSelf","glTexCoordPointer");
-   // Work out the last cell we actually need to draw
-   lastcell = (cursorDrawing) ? cursorPos : (stripSize - 1);
-   if (lastcell > lastVisibleCell) {
-      lastcell = lastVisibleCell;
-   }
-   // Now go draw all array elements from firstVisibleCell to lastcell
-   first = firstVisibleCell * 4;
-   count = (1 + lastcell - firstVisibleCell) * 4;
-   if (count == 0) {
-      return;
-   }
-   if (first < 0) {
-      LogError("drawSelf", "Likely error: GLint first < 0");
-   }
-   if ((count % 4) != 0 || (count / 4) > stripSize) {
-      LogError("drawSelf", "Likely error: GLsizei count incorrect");
-   }
-   glDrawArrays(GL_QUADS, first, count); /// was +1
-   CheckGLError("drawSelf","glDrawArrays");
-   // Now we draw some motion trails behind the falling cursor.
-   // You don't consciously notice it, but it makes a big difference.
-   if (cursorDrawing) {
-      jitter = 0.75 * stripParams.cursorSpeed * stripParams.cellSize;
-      glDisableClientState(GL_COLOR_ARRAY);
-      CheckGLError("drawSelf","glDisableClientState(GL_COLOR_ARRAY)");
-      for (i=0; i<3; i++) {
-         tenths = (GLfloat)i * 0.1;
-         glTranslatef(0.0,jitter,0.0); // jitter translation matrix up a bit
-         CheckGLError("drawSelf","glTranslatef");
-         glColor4f(1.0 - tenths, 1.0 - tenths, 1.0 - tenths, 0.5 - tenths);
-         CheckGLError("drawSelf","glColor4f");         
-         glDrawArrays(GL_QUADS, 4 * cursorPos, 4);
-         CheckGLError("drawSelf","glDrawArrays");
-      }
-      glEnableClientState(GL_COLOR_ARRAY);
-      CheckGLError("drawSelf","glEnableClientState(GL_COLOR_ARRAY)");
-      glTranslatef(0.0,-3*jitter,0.0); // translate back again
-      CheckGLError("drawSelf","glTranslatef");
-   }
-}
-
 // Animate the strip, return true if the entire lifecycle of this strip is complete
 - (BOOL) animateSelfIsComplete
 {
 int c;
-GLfloat minY, cursLX, cursRX, maxX;
+float minY, cursLX, cursRX, maxX;
 BOOL nearfront;
 float zapchance;
 
@@ -480,10 +488,10 @@ float zapchance;
             // Animated cell, will change glyph
             // If it's the top cell, give it a random value
             if (c == 0) {
-               cellContents[c] = 1 + (random() % (stripParams.numGlyphs - 1));
+               cellContents[c] = 1 + safeRandom(stripParams.numGlyphs - 1);
             } else if (cellState[c-1] <= 1) {
                // If the cell above isn't alive, give this one a random value
-               cellContents[c] = 1 + (random() % (stripParams.numGlyphs - 1));
+               cellContents[c] = 1 + safeRandom(stripParams.numGlyphs - 1);
             } else {
                // Otherwise give this one the value of the cell above
                cellContents[c] = cellContents[c-1];
@@ -494,7 +502,7 @@ float zapchance;
                cellState[c] = 0;
             }
             // A cell is never less alive than the one below it
-            if (c < stripSize) {
+            if (c + 1 < stripSize) {
                if (cellState[c+1] > cellState[c]) {
                   cellState[c] = cellState[c+1];
                }
@@ -518,8 +526,10 @@ float zapchance;
    if ((cursLX > maxX) || (cursRX < -maxX)) {
       return TRUE;
    }
-   // Don't need this any more
-   [self computeQuadVertices:stripSize x:myX y:myY z:myZ];
+   // Don't need this any more.  Only z changed since the last frame (x and
+   // the per-cell y are constant), so the z-only refresh does the same work
+   // with 4 writes per cell instead of 12 — bit-identical quadArray.
+   [self refreshQuadVerticesZ:myZ];
    // Generate the cursor
    [self computeCursor:cursorPos offset:cursorOffset];
    // I'm not dead yet!

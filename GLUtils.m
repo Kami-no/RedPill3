@@ -18,55 +18,49 @@
 // Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
 // or visit <URL:http://www.fsf.org/>
 
-#import <OpenGL/glu.h>
 #import "GLUtils.h"
+#import <string.h>
 
-// The main change between this function and the Apple version is that
-// this one counts the number of errors, and silently ignores errors
-// after the first three.
-// This is because some users discovered that RedPill would report GL
-// errors *even when everything worked fine*, and their system log would
-// get filled up with 30 lines of error text every second until it ate
-// all available disk space. Ouch!
+// get_gl_error_name and CheckGLError are gone with the
+// OpenGL path.  LogError (below) stays — the rate-limited general error
+// logger used on every failure path in the Metal codebase.
 
-const char* get_gl_error_name(GLenum error)
-{
-    switch (error) {
-      #define CASE(x) case x: return #x;
-          CASE(GL_INVALID_ENUM)
-          CASE(GL_INVALID_FRAMEBUFFER_OPERATION)
-          CASE(GL_INVALID_OPERATION)
-          CASE(GL_INVALID_VALUE)
-          CASE(GL_NO_ERROR)
-          CASE(GL_OUT_OF_MEMORY)
-          CASE(GL_STACK_OVERFLOW)
-          CASE(GL_STACK_UNDERFLOW)
-      #undef CASE
-          default:
-              return NULL;
-    }
-}
+// PER-SITE rate limit (2026-12-21).  The old budget was ONE process-wide
+// counter (the first 4 LogErrors, ever): a screensaver process can live for
+// days, so after 4 unrelated hiccups every later failure was silent — early
+// transients masked persistent ones, and field diagnostics went dark.  Now
+// each distinct `func` gets its own budget of kLogErrorBudget logs, so
+// unrelated failure sites can't exhaust each other.  The site table holds
+// kLogErrorMaxSites distinct function names; a call from one MORE distinct
+// site than the table holds is silent (no call site in this codebase comes
+// close to 32 — it is headroom, not a limit in practice).
+//
+// Thread model unchanged from the original: not atomic, callers are
+// main-thread (the screensaver draws and animates on the main thread).
 
-__private_extern__ void CheckGLError(const char *func, const char *note)
-{
-  static int errcount = 0;
-
-  GLenum error = glGetError();
-  if (error)
-  {
-    if (errcount < 4) {
-      errcount += 1;
-      NSLog(@"%s.%s: %s (%d)", func, note, get_gl_error_name(error), error);
-    }
-  }
-}
+#define kLogErrorBudget 4
+#define kLogErrorMaxSites 32
 
 __private_extern__ void LogError(const char *func, const char *note)
 {
-  static int logcount = 0;
-  
-  if (logcount < 4) {
-    logcount += 1;
+  static struct { const char *func; int count; } sites[kLogErrorMaxSites];
+  static int siteCount = 0;
+  int i;
+
+  for (i = 0; i < siteCount; i++) {
+    if (strcmp(sites[i].func, func) == 0) {
+      if (sites[i].count < kLogErrorBudget) {
+        sites[i].count += 1;
+        NSLog(@"%s: %s", func, note);
+      }
+      return;
+    }
+  }
+  if (siteCount < kLogErrorMaxSites) {
+    sites[siteCount].func = func;
+    sites[siteCount].count = 1;
+    siteCount += 1;
     NSLog(@"%s: %s", func, note);
   }
+  // Beyond the table: silent by design (see the comment above).
 }

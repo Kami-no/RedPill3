@@ -1,0 +1,28 @@
+# Text normalization: LF in the repo, checkout-native elsewhere.
+* text=auto
+
+# Binary assets — tracked, but never diffed or text-merged.  (Git sniffs
+# these as binary by content already; explicit so tools that don't sniff —
+# and GitHub's linguist classification — agree.)
+*.nib   -text -diff
+*.png   -text -diff
+*.tiff  -text -diff
+*.metallib -text -diff
+*.saver -text -diff
+
+# Build/test outputs.  All gitignored — these markings only matter if one
+# is ever force-added; they also keep linguist out of generated-file stats.
+RedPillTests  -text -diff
+*.o           -text -diff
+*.o.tmp       -text -diff
+
+# Xcode project file: machine-WRITTEN (Xcode rewrites UUIDs/sections on
+# nearly every project edit) though human-authored — the only such tracked
+# file in the repo.  linguist-generated collapses it behind "view generated"
+# in GitHub PR / GitLab MR diff views so real changes aren't drowned in
+# UUID churn.  merge=union keeps independent line edits mergeable; review
+# the result after any merge (duplicate build-file entries are possible).
+# NOTE: *.nib are deliberately NOT marked — the .xib sources aren't in the
+# repo, so the compiled nibs are source-of-truth and their changes should
+# stay visible in reviews.
+*.pbxproj merge=union linguist-generated=true

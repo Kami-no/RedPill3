@@ -19,46 +19,43 @@
 // or visit <URL:http://www.fsf.org/>
 
 #import <Cocoa/Cocoa.h>
-#import <OpenGL/OpenGL.h>
-#import <OpenGL/gl.h>
-#import <OpenGL/glext.h>
-#import <OpenGL/glu.h>
 #import "GLUtils.h"
 
 // This code encapsulates all the ugly details of loading a texture from a graphics file
-// into allocated memory, and converting it into the format needed by OpenGL.
+// into allocated memory, and converting it into the format needed by the renderer.
+// (Purely a CPU-side bitmap decoder here — it feeds MetalGlyphTexture.)
 @interface MatrixTexture : NSObject {
    // Size of texture (height and width)
    NSSize size;
 
-   // Format of texture (GL_RGB or GL_RGBA)
-   GLenum format;
-
    // Raw data
    char *data;
 
-   // OpenGL handle used to refer to texture
-   GLuint texture;
-
-   // View context to use for OpenGL operations
-   NSOpenGLView *glview;
+   // Stride of `data` (bytes per row) — set by loadBitmap: on success.
+   // Exposed for MetalGlyphTexture: decoded rows are
+   // tight (pinned by MetalGlyphTextureTests).
+   NSUInteger rowBytes;
 
    // Has the texture data been successfully loaded?
    BOOL fileWasLoaded;
-
-   // Bitmap data for glyphs
-   NSMutableData *dataobj;
 }
 
-- (instancetype)initWithNSOpenGLView:(NSOpenGLView *)someview NS_DESIGNATED_INITIALIZER;
-
-// Method to load texture from a file 
-// (kept in the application package Contents/Resources folder)
-- (BOOL)loadFromFile:(NSString *)filename;
-
-// Accessor method for GL texture ID
-@property (NS_NONATOMIC_IOSONLY, readonly) GLuint GLtexture;
+// Load the bitmap file CPU-side into `data` (row-flipped; stride recorded
+// in `rowBytes`).  The sole load path: MetalGlyphTexture.loadFromFile:
+// decodes the atlas with this.
+- (BOOL)loadBitmap:(NSString *)filename;
 
 // Accessor method for whether the file has been loaded successfully yet
 @property (NS_NONATOMIC_IOSONLY, readonly) BOOL fileLoaded;
+
+// Stride (bytes per row) of the raw bitmap `data` — valid after a
+// successful loadBitmap:.
+@property (NS_NONATOMIC_IOSONLY, readonly) NSUInteger rowBytes;
+
+// Raw row-flipped bitmap buffer (stride = `rowBytes`) and its dimensions —
+// valid after a successful loadBitmap:.  The ivars above are @protected by
+// default, so consumers need public accessor surface: MetalGlyphTexture
+// consumes the decoded buffer.
+@property (NS_NONATOMIC_IOSONLY, readonly) char *data;
+@property (NS_NONATOMIC_IOSONLY, readonly) NSSize size;
 @end

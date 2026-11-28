@@ -44,12 +44,18 @@
    [fog setFloatValue:[defaults floatForKey:FOG_KEY]];
    [topstart setState:[defaults boolForKey:TOPSTART_KEY]];
    [mainonly setState:[defaults boolForKey:MAINONLY_KEY]];
+   // Spoon checkbox: ephemeral easter egg, no persistence needed
+   [spoon setState:FALSE];
    // Find out version from bundle
    NSBundle *bundle = [NSBundle bundleForClass:[self class]];
-   NSMutableString *versionString = [[NSMutableString alloc]
-      initWithString:[bundle infoDictionary][@"CFBundleShortVersionString"]];
+   // Guard against a missing version key: initWithString:nil (or
+   // setStringValue:nil) would throw and take the prefs sheet down.
+   NSString *versionString = [bundle infoDictionary][@"CFBundleShortVersionString"];
+   if (versionString == nil) {
+      LogError("window", "CFBundleShortVersionString missing from Info.plist.");
+      versionString = @"(unknown)";
+   }
    [version setStringValue:versionString];
-   [spoon setState:FALSE];
    // Hide spoon mode most of the time
    if ((random() % 5) != 3) {
       [spoon setTransparent:TRUE];
@@ -76,12 +82,20 @@
 // The About button takes them to a web site
 - (IBAction)about:(id)sender
 {
-   [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:@"https://wwm4u.de/redpill"]];
+   // The 10.15+ openURL:configuration: API (deployment target >= 12.0);
+   // an empty configuration means "defaults".
+   NSWorkspaceOpenConfiguration *config = [[NSWorkspaceOpenConfiguration alloc] init];
+   [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:@"https://kami-no.ru/"]
+                            configuration:config
+                        completionHandler:nil];
 }
 
 - (IBAction)cancel:(id)sender
 {
-   [NSApp endSheet:[self window]];
+   // [super window] on purpose: [self window] re-runs the whole getter,
+   // which re-reads defaults from disk as a side effect right before the
+   // sheet closes.
+   [NSApp endSheet:[super window]];
 }
 
 - (IBAction)spoonclick:(id)sender
@@ -116,7 +130,6 @@
       alert.messageText = @"Realize";
       alert.informativeText = @"There is no spoon.";
       [alert runModal];
-      [self about:sender];
    }
    // Update to disk
    [defaults synchronize];
@@ -124,6 +137,6 @@
    // Tell the main scrensaver loop to reload the preferences from us
    [[NSNotificationCenter defaultCenter] postNotificationName:PREFS_NOTIFICATION object:nil];
    
-   [NSApp endSheet:[self window]];
+   [NSApp endSheet:[super window]]; // see cancel: — avoid the [self window] side effect
 }
 @end

@@ -15,7 +15,7 @@
 //
 // You should have received a copy of the GNU General Public License
 // along with this program; if not, write to the Free Software
-// Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA 02111-1307  USA
+// Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
 // or visit <URL:http://www.fsf.org/>
 
 #import "MatrixView.h"
@@ -24,19 +24,38 @@
 #import "MatrixMacros.h"
 #import "MatrixStripParams.h"
 #import <GLKit/GLKMatrix4.h>
+// The engine type is only forward-declared by MatrixMetalView.h, so reaching
+// metalView.engine.device / .glyphTexture needs the full interface.
+#import "MetalRenderEngine.h"
+
+// Private Metal rendering helpers — internal, no external callers (verified
+// across the tree).  renderStrips: is the shared per-frame render helper
+// used by drawMetal (full frame) and the
+// shared per-frame render helper used by drawMetal (full frame) and the
+// clear-only paths (startAnimation pre-clear, blanking) with nil strips.
+@interface MatrixView ()
+{
+}
+- (void)initMetal;
+- (void)resizeMetal:(int)width :(int)height;
+- (void)drawMetal;
+- (void)renderStrips:(NSArray <MatrixStrip *> * _Nullable)strips;
+- (void)updateScreenAssignment;
+- (void)screenParametersChanged:(NSNotification *)n;
+@end
 
 @implementation MatrixView
 
 /// SECTION ONE
 /// Core ScreenSaverView method implementations
 
-// Override setFrameSize to resize the GL universe too.
+// Override setFrameSize to resize the Metal universe too.
 - (void)setFrameSize:(NSSize)newSize
 {
    [super setFrameSize:newSize];
-   if (glview != nil) {
-      [glview setFrameSize:newSize];
-      [self resizeGL:(int)newSize.width :(int)newSize.height];
+   if (metalView != nil) {
+      [metalView setFrameSize:newSize];
+      [self resizeMetal:(int)newSize.width :(int)newSize.height];
    }
 }
 
@@ -44,14 +63,6 @@
 // The frame may be a full screen, or a preview window.
 - (instancetype)initWithFrame:(NSRect)frame isPreview:(BOOL)previewmode
 {
-// Note that double buffering makes performance worse and doesn't improve display quality,
-// so we don't demand it
-NSOpenGLPixelFormatAttribute attributes[] = {
-   NSOpenGLPFAColorSize, 16,
-   NSOpenGLPFAAlphaSize, 8,
-   (NSOpenGLPixelFormatAttribute)0};
-NSOpenGLPixelFormat *pixformat;
-
    isPreview = previewmode;
    // Initialize the superclass to set up the environment for the screensaver
    self = [super initWithFrame:frame isPreview:isPreview];
@@ -79,15 +90,17 @@ NSOpenGLPixelFormat *pixformat;
       CURSOR_KEY: CURSOR_DEFAULT,
       FOG_KEY: FOG_DEFAULT,
       TOPSTART_KEY: TOPSTART_DEFAULT,
-      MAINONLY_KEY: MAINONLY_DEFAULT,
-      SPOON_KEY: SPOON_DEFAULT};
+      MAINONLY_KEY: MAINONLY_DEFAULT};
    [defaults registerDefaults:defdefs];
    // Now load either those defaults, or the user's prior choice of preferences
    [self loadDefaults:nil];
 
    // Work out if we're running on the main display
-   // This lets us offer a "run on main screen only" option for when OpenGL doesn't like running two monitors
-   isMainScreen = ((frame.origin.x == 0 && frame.origin.y == 0) || isPreview);
+   // This lets us offer a "run on main screen only" option for when the renderer doesn't like running two monitors
+   // (the containment logic lives in isMainScreenForOrigin:isPreview: —
+   // see there for the history, including the original "always main" bug).
+   [self updateScreenAssignment];
+
    // If we're running in preview mode, we need to set up a notification so the preferences dialog
    // can tell us when we need to reload our parameters to show the changes.
    // Note that the notification center should always be set up, otherwise it's possible to cause
@@ -97,26 +110,53 @@ NSOpenGLPixelFormat *pixformat;
          selector:@selector(loadDefaults:)
              name:PREFS_NOTIFICATION
            object:nil];
-   
-   // Create pixel format
-   pixformat = [[NSOpenGLPixelFormat alloc] initWithAttributes:attributes];
-   if(!pixformat) {
-      LogError("initWithFrame", "Failed to create a suitable pixel format. Your graphics card can't cope with this screensaver, sorry.");
-      return nil;
-   }
 
-   // Create the GL context
-   // QUERY: Why NSZeroRect? Why not frame? I don't know, perhaps someone can tell me...
-   glview = [[MatrixOpenGLView alloc] initWithFrame:NSZeroRect pixelFormat:pixformat];
-   if (glview == nil) {
-      LogError("initWithFrame", "Failed to initialize OpenGL. Not my fault.");
-      return nil;
-   }
-   // We do the actual glFoo initialization calls later
-   didGLinit = FALSE;   
-   // Make the GL context a subview of us
-   [self addSubview:glview];
-   // Now we can release our handle on it
+   // Re-evaluate which screen we're on when the display configuration
+   // changes (plug/unplug, rearrange, resolution switch).  isMainScreen
+   // used to be computed ONCE here at init, so "main screen only" could
+   // keep drawing on (or keep blanking) a display that had since moved —
+   // wrong until the saver process restarted.  The handler just re-runs
+   // updateScreenAssignment; drawRect/animateOneFrame pick the new flag up
+   // on the next frame.
+   [[NSNotificationCenter defaultCenter]
+      addObserver:self
+         selector:@selector(screenParametersChanged:)
+             name:NSApplicationDidChangeScreenParametersNotification
+           object:nil];
+
+   // Create the Metal view.  Real frame — NOT NSZeroRect: an MTKView zero
+   // frame yields zero-size drawables forever.  MatrixMetalView's designated
+   // init NEVER returns nil (a nil device LogErrors and renders black), so
+   // there is no "failed to initialize" nil path here.  [self bounds] makes
+   // the MTKView fill the saver view; setFrameSize: keeps it in step.
+   // Black-screen fix (compositing): make the saver view layer-backed
+   // BEFORE the Metal subview joins, so its CAMetalLayer composites reliably
+   // in the screensaver host.  A CAMetalLayer inside a non-layer-backed
+   // hierarchy can present to a drawable that never reaches the screen — the
+   // host renders black even though the engine produced pixels.  MTKView is
+   // layer-backed on its own; this backstops the parent so the whole
+   // hierarchy is in the window's layer tree.
+   self.wantsLayer = YES;
+   metalView = [[MatrixMetalView alloc] initWithFrame:[self bounds]];
+   // We do the actual per-frame Metal work later (drawRect → drawMetal)
+   didMetalInit = FALSE;
+   // Make the Metal view a subview of us
+   [self addSubview:metalView];
+   // Under ARC the view hierarchy retains metalView for us (addSubview:)
+   // Black-screen fix (degenerate projection): seed the aspect ratio from
+   // the initial frame NOW.  resizeMetal: (aspectRatio's ONLY setter) runs
+   // from setFrameSize:, which the host may not call before the first
+   // drawRect — and metalView is created after [super initWithFrame:], so a
+   // resize that lands during super-init is skipped (metalView == nil guard).
+   // With aspectRatio == 0, renderStrips:'s GLKMatrix4MakePerspective(fov, 0,
+   // 40, 250) produces m[0][0] = inf, clipping EVERY vertex's x to +/-inf:
+   // the whole scene projects to nothing while encodeStrips still "succeeds"
+   // (lastMvpBuffer non-null — a false positive).  Proven offscreen:
+   // aspect-0 -> 0/307200 px vs aspect-OK -> 159 px on the SAME strips/engine/
+   // texture.  Seeding it means the first frame is correct even if no resize
+   // ever arrives; a later setFrameSize -> resizeMetal: overwrites it with
+   // the same value.
+   [self resizeMetal:(int)[self bounds].size.width :(int)[self bounds].size.height];
    // Set the animation speed
    [self setAnimationTimeInterval:1/30.0];
    // Initialize the parameters which aren't editable in the dialog box.
@@ -136,12 +176,60 @@ NSOpenGLPixelFormat *pixformat;
 }
 
 // Handle a change of preferences/configuration
+// Which screen this saver is on — a pure function of origin + preview over
+// the NSScreen enumeration, so it is testable headless (MatrixViewTests
+// calls it directly; instantiating a ScreenSaverView needs an AppKit
+// context the CLI runner doesn't have).  Routes: init (once) and
+// screenParametersChanged: (every display configuration change).
++ (BOOL)isMainScreenForOrigin:(NSPoint)origin isPreview:(BOOL)isPreview
+{
+   if (isPreview) {
+      // The preview pane always renders (it lives in the prefs window,
+      // which is by definition on the active/main display).
+      return YES;
+   }
+   // Find the screen that actually contains this saver's frame and compare
+   // *that* to the main screen.  The original code compared
+   // [NSScreen mainScreen] to [[NSScreen screens] firstObject], which is
+   // effectively always true and never looked at where this instance is
+   // running — so "main only" never blanked a secondary display.
+   NSScreen *myScreen = nil;
+   for (NSScreen *screen in [NSScreen screens]) {
+      if (NSPointInRect(origin, [screen frame])) {
+         myScreen = screen;
+         break;
+      }
+   }
+   if (myScreen == nil) {
+      // No screen contains our origin (odd geometry) — assume main.
+      myScreen = [NSScreen mainScreen];
+   }
+   return (myScreen == [NSScreen mainScreen]);
+}
+
+// Re-read the screen assignment into isMainScreen (init + the
+// display-configuration observer).
+- (void)updateScreenAssignment
+{
+   isMainScreen = [MatrixView isMainScreenForOrigin:[self frame].origin
+                                          isPreview:isPreview];
+}
+
+// NSApplicationDidChangeScreenParametersNotification handler — fires on
+// display plug/unplug, arrangement and resolution changes.  drawRect and
+// animateOneFrame consult isMainScreen every frame, so the new value takes
+// effect on the next frame with no other coordination.
+- (void)screenParametersChanged:(NSNotification *)n
+{
+   [self updateScreenAssignment];
+}
+
 - (void)loadDefaults:(NSNotification *) n
 {
    // Work out what our defaults are called
    NSString *identifier = [[NSBundle bundleForClass:[self class]] bundleIdentifier];
    if(identifier == nil) {
-      LogError("initWithFrame", "Trying to load preferences but identifier is nil.");
+      LogError("loadDefaults", "Trying to load preferences but identifier is nil.");
       return;
    }
    // Load defaults
@@ -156,23 +244,12 @@ NSOpenGLPixelFormat *pixformat;
    saverParams.fogDensity = [defaults floatForKey:FOG_KEY] / 100.0;
    saverParams.minStartY = ([defaults boolForKey:TOPSTART_KEY] ? 1.0 : 0.0);
    mainScreenOnly = ([defaults boolForKey:MAINONLY_KEY] ? 1 : 0);
-   // Check for main screen only and this isn't main screen
-   if (mainScreenOnly && !isMainScreen) {
-      return;
-   }
-   // If fog value is now zero, disable fog
-   if (glview == nil) {
-      // Oops, nothing we can do
-      return;
-   }
-   [[glview openGLContext] makeCurrentContext];
-   if (saverParams.fogDensity == 0.0) {
-      glDisable(GL_FOG);
-      CheckGLError("loadDefaults","glDisable(GL_FOG)");
-   } else {
-      glEnable(GL_FOG);
-      CheckGLError("loadDefaults","glEnable(GL_FOG)");
-   }
+   // Fog is passed PER FRAME (there is no persistent fog state to push):
+   // drawMetal → renderStrips: computes fogEnabled = (fogDensity != 0) and
+   // hands fogStart/fogEnd to renderFrame, so a prefs change takes effect on
+   // the next frame automatically.  GL_FOG_DENSITY stays INERT under
+   // GL_LINEAR (faithful — do not "fix"); the slider's only visual effect
+   // is fog on/off at density==0.
 }
 
 - (void)startAnimation
@@ -180,30 +257,36 @@ NSOpenGLPixelFormat *pixformat;
    // Anything to do?
    if (mainScreenOnly && !isMainScreen) {
       return;
-   }  
+   }
 
-   if (glview == nil) {
-      LogError("startAnimation", "OS called startAnimation before NSOpenGLView initialized. This should not happen.");
+   if (metalView == nil) {
+      LogError("startAnimation", "OS called startAnimation before the Metal view initialized. This should not happen.");
       return;
    }
-   // Clear the screen to black, so that the screensaver fades to black
-   [[glview openGLContext] makeCurrentContext];
-   glClearColor(0.0, 0.0, 0.0, 0.0);
-   CheckGLError("startAnimation","glClearColor(0.0, 0.0, 0.0, 0.0)");
-   glClear(GL_COLOR_BUFFER_BIT);
-   CheckGLError("startAnimation","glClear(GL_COLOR_BUFFER_BIT)");
-   glFlush();
-   CheckGLError("startAnimation","glFlush");
+   // Clear the screen to black, so that the screensaver fades to black.
+   // A clear-only frame (nil strips → renderFrame clears (0,0,0,0), encodes
+   // nothing, presents).
+   [self renderStrips:nil];
    // Allocate the texture storage object if necessary
-      [[glview openGLContext] makeCurrentContext];
    if (matrixGlyphs == nil) {
-      matrixGlyphs = [[MatrixTexture alloc] initWithNSOpenGLView:glview];
+      // The device comes from the engine (MatrixMetalView exposes engine,
+      // not device); a nil device (no GPU) yields a texture-less atlas that
+      // renders black — loud, not a silent skip (the MatrixMetalView pattern).
+      matrixGlyphs = [[MetalGlyphTexture alloc] initWithDevice:metalView.engine.device];
    }
    // Load and bind the texture bitmap
    if (![matrixGlyphs fileLoaded]) {
       // Load the PNG of glyphs
       [matrixGlyphs loadFromFile:@"Glyphs.png"];
    }
+   // Wire the loaded atlas into the engine so renderFrame's encodeStrips
+   // samples it.  This MUST happen here (not only in initMetal): drawRect
+   // can run before startAnimation (the OS does this "quite a lot" — see
+   // animateOneFrame/drawMetal), and didMetalInit prevents re-init — so
+   // wiring only in initMetal would leave engine.glyphTexture nil forever in
+   // that order.  startAnimation always runs before the first real frame, so
+   // it is the authoritative wiring site; initMetal re-wires defensively.
+   metalView.engine.glyphTexture = matrixGlyphs.texture;
    // Set up some parameters
    x = 0.0;
    y = 0.0;
@@ -212,10 +295,23 @@ NSOpenGLPixelFormat *pixformat;
 
 - (void)stopAnimation
 {
-   // Release the textures
+   // Release the textures and strips
    if (matrixGlyphs != nil) {
-      // very important!
+      // very important! Free the texture explicitly while it's still usable
+      // — dealloc-time release is fragile.  MetalGlyphTexture.unloadTexture
+      // nils the MTLTexture reference; idempotent.
+      [matrixGlyphs unloadTexture];
       matrixGlyphs = nil;
+   }
+   // Also drop the engine's reference to the atlas so the MTLTexture is
+   // actually released — the engine holds it strongly across stop/start, so
+   // without this the texture lingers in VRAM until the next startAnimation
+   // re-wires it.  Setting a property on a nil engine/metalView is a safe
+   // no-op.
+   metalView.engine.glyphTexture = nil;
+   if (matrixStrips != nil) {
+      [matrixStrips removeAllObjects];
+      matrixStrips = nil;
    }
    [super stopAnimation];
 }
@@ -225,33 +321,41 @@ NSOpenGLPixelFormat *pixformat;
 {
    [super drawRect:rect];
 
-   
-   // Initialize OpenGL if necessary
-   if (!didGLinit) {
-      didGLinit = TRUE;
-      [self initGL];
-   }
-   
-   if (glview == nil) {
-     return;
-   }
-   
-   if (mainScreenOnly && !isMainScreen) {
-     [[glview openGLContext] makeCurrentContext];
-     glClearColor(0.0, 0.0, 0.0, 0.0);
-     return;
-   }     
-   
-   [self drawGL];
 
-   // This is where we'd flush the double buffer to the screen if we were using one, with
-   // [[glview openGLContext] flushBuffer];
+   // Initialize Metal if necessary.  The persistent render state lives in
+   // the engine's render pipeline state (created with the engine) + the
+   // shader; fog start/end/enabled and the MVP are passed PER FRAME
+   // (renderStrips:), so there is no persistent state to initialize here.
+   // initMetal is a guard + defensive atlas wiring (startAnimation is the
+   // authoritative wiring site).
+   if (!didMetalInit) {
+      didMetalInit = TRUE;
+      [self initMetal];
+   }
+
+   if (metalView == nil) {
+     return;
+   }
+
+   if (mainScreenOnly && !isMainScreen) {
+     // Blanking path: clear-only frame.  Metal's renderFrame always presents
+     // (commits), so there is no flush distinction to mirror; this and
+     // startAnimation's pre-clear are both clear-only renderStrips:nil, kept
+     // as separate call sites.
+     [self renderStrips:nil];
+     return;
+   }
+
+   [self drawMetal];
+
+   // No flush needed — renderFrame presents the drawable (commit) inside
+   // drawMetal.
 }
 
 - (void)animateOneFrame
 {
-GLfloat xs,ys;
-GLfloat d;
+float xs,ys;
+float d;
 int cells;
 MatrixStrip *strip;
 MatrixStrip *newstrip;
@@ -261,11 +365,11 @@ int i;
 struct MatrixStripParams tweaked;
 
 
-   if (glview == nil) {
-      LogError("animateOneFrame", "OS called animateOneFrame before NSOpenGLView initialized. This should not happen.");
+   if (metalView == nil) {
+      LogError("animateOneFrame", "OS called animateOneFrame before the Metal view initialized. This should not happen.");
       return;
    }
-   
+
    // Anything to do?
   if (mainScreenOnly && !isMainScreen) {
     return;
@@ -276,7 +380,7 @@ struct MatrixStripParams tweaked;
        // and shouldn't be reported as an error
       return;
    }
-   
+
    // Allocate the array of matrix strips if necessary
    if (matrixStrips == nil) {
       matrixStrips = [[NSMutableArray alloc] init];
@@ -327,7 +431,7 @@ struct MatrixStripParams tweaked;
              [matrixStrips insertObject:newstrip atIndex:0];
           }
        }
-      // Now send a release, as the array will have retained it
+      // Under ARC the array retains the strip for us; nothing to release
    }
    // Animate all the strips
    maxi = [matrixStrips count];
@@ -341,6 +445,8 @@ struct MatrixStripParams tweaked;
          i -= 1;
          maxi -= 1;
          // Plus we can now spawn new strips faster
+         // (Intentional: never reset — after the first completion the spawn
+         // rate ratchets up by 0.05 per completion, up to 1.0.)
          if (saverParams.spawnChance < 1.0) {
             saverParams.spawnChance += 0.05;
          }
@@ -351,135 +457,140 @@ struct MatrixStripParams tweaked;
 }
 
 /// SECTION TWO
-/// Everything OpenGL
+/// Everything Metal
 
-// Initialize OpenGL
-- (void)initGL
+// Initialize Metal
+- (void)initMetal
 {
-GLfloat fogcolor[4] = {0.0, 0.0, 0.0, 1.0};
-
-   // Check there's an NSOpenGLView before we continue
-   if (glview == nil) {
-      LogError("initGL", "Screensaver called initGL before NSOpenGLView initialized. This should not happen.");
+   // Check there's a Metal view before we continue
+   if (metalView == nil) {
+      LogError("initMetal", "Screensaver called initMetal before the Metal view initialized. This should not happen.");
       return;
    }
-   // OK, let's go
-   [[glview openGLContext] makeCurrentContext];
-   // All we need is flat shaded polygons
-   glShadeModel(GL_FLAT);
-   CheckGLError("initGL","glShadeModel(GL_FLAT)");
-   // Enable textures, use them to modulate the brightness of the pixels of the quads we draw
-   glTexEnvf(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
-   CheckGLError("initGL","glTexEnvf(GL_MODULATE)");
-   glEnable(GL_TEXTURE_2D);
-   CheckGLError("initGL","glEnable(GL_TEXTURE_2D)");
-   // Skip stuff that's almost black
-   glAlphaFunc(GL_GEQUAL, 0.0625);
-   CheckGLError("initGL","glAlphaFunc(GL_GEQUAL, 0.0625)");
-   // Set up the blending function for drawing the text quads
-   glEnable(GL_BLEND);
-   CheckGLError("initGL","glEnable(GL_BLEND)");
-   glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-   // Enable fog
-   glEnable(GL_FOG);
-   CheckGLError("initGL","glEnable(GL_FOG)");
-   glFogi(GL_FOG_MODE, GL_LINEAR);
-   CheckGLError("initGL","glFogi");
-   glFogfv(GL_FOG_COLOR, fogcolor);
-   CheckGLError("initGL","glFogf(GL_FOG_COLOR)");
-   glFogf(GL_FOG_DENSITY, saverParams.fogDensity);
-   CheckGLError("initGL","glFogf(GL_FOG_DENSITY)");
-   glFogf(GL_FOG_START, CLIP_NEAR);
-   CheckGLError("initGL","glFogf(GL_FOG_START)");
-   glFogf(GL_FOG_END, CLIP_FAR*1.2);
-   CheckGLError("initGL","glFogf(GL_FOG_END)");
-   // Now maybe disable fog...
-   if (saverParams.fogDensity == 0.0) {
-      glDisable(GL_FOG);
-      CheckGLError("initGL","glDisable(GL_FOG)");
-   } else {
-      glEnable(GL_FOG);
-      CheckGLError("initGL","glEnable(GL_FOG)");
+   // The GL path set persistent context state at this point — shade model
+   // (GL_FLAT), texenv MODULATE, texture enable, alpha test (GEQUAL 0.0625),
+   // blend (SRC_ALPHA/ONE_MINUS_SRC_ALPHA), fog mode/color/density/start/end,
+   // and the three client-array enables.  ALL of that lives in the engine's
+   // render pipeline state (created with the engine: blend
+   // SRC_ALPHA/ONE_MINUS_SRC_ALPHA on RGB+A, no depth, no cull) and the
+   // shader (combined-alpha test, MODULATE, GL_LINEAR fog toward black);
+   // fog start/end/enabled and the MVP are passed PER FRAME (renderStrips:).
+   // So there is NO persistent Metal state to initialize here.
+   //
+   // The one wiring step: ensure the engine samples the glyph atlas.
+   // startAnimation wires it too (and is the authoritative site — see the
+   // comment there), so this is a defensive no-op when the atlas isn't loaded
+   // yet; the engine's nil-glyphTexture guard refuses draws until then.
+   if (matrixGlyphs != nil) {
+      metalView.engine.glyphTexture = matrixGlyphs.texture;
    }
-   // We use GL arrays for drawing the Matrix strips, so enable them now
-   glEnableClientState(GL_VERTEX_ARRAY);
-   CheckGLError("initGL","glEnableClientState(GL_VERTEX_ARRAY)");
-   glEnableClientState(GL_COLOR_ARRAY);
-   CheckGLError("initGL","glEnableClientState(GL_COLOR_ARRAY)");
-   glEnableClientState(GL_TEXTURE_COORD_ARRAY);
-   CheckGLError("initGL","glEnableClientState(GL_TEXTURE_COORD_ARRAY)");   
 }
 
-// Set up viewport and projection appropriately for the given screen rectangle
-- (void)resizeGL:(int)width :(int) height
+// Set up the projection for the given screen rectangle
+- (void)resizeMetal:(int)width :(int) height
 {
-   if (glview == nil) {
-      LogError("resizeGL", "Screensaver called resizeGL before NSOpenGLView initialized. This should not happen.");
+   if (metalView == nil) {
+      LogError("resizeMetal", "Screensaver called resizeMetal before the Metal view initialized. This should not happen.");
       return;
    }
-   [[glview openGLContext] makeCurrentContext];
-   glViewport(0, 0, width, height);
-   CheckGLError("resizeGL","glViewport");
-   glMatrixMode(GL_PROJECTION);
-   CheckGLError("resizeGL","glMatrixMode(GL_PROJECTION)");
-   glLoadIdentity();
-   CheckGLError("resizeGL","glLoadIdentity");
+   // Black-screen fix: zero-size guard.  A 0/0 aspect is NaN and x/0 is
+   // BOTH consumers read: the per-frame MVP (renderStrips: ->
+   // GLKMatrix4MakePerspective -> m[0]=NaN/inf -> every vertex NaN/inf ->
+   // black) and the spawn math in animateOneFrame (xs = ys * aspectRatio ->
+   // strips at NaN x, invisible until they complete and are replaced).  The
+   // host hands some activation paths a ZERO frame at init, so the seed in
+   // initWithFrame: would divide by zero; keep the previous value instead —
+   // drawMetal's per-frame self-heal sync and any later setFrameSize: both
+   // re-run this with the real size once it arrives.  Silent by design: a
+   // zero-size transient is legitimate host behavior, not an error (console
+   // hygiene); the heal is observable in the rendered frame.
+   if (width <= 0 || height <= 0) {
+      return;
+   }
+   // The GL path set the viewport (glViewport) here and pushed the projection
+   // matrix (glMultMatrixf(GLKMatrix4MakePerspective...)) onto the identity
+   // modelview.  Metal has NO persistent projection state
+   // — the MVP is built PER FRAME in renderStrips: from aspectRatio and handed
+   // to renderFrame.  So a resize only updates the aspect ratio (which the
+   // spawn math in animateOneFrame and the per-frame MVP both read).
    // 45 degrees FOV = 50mm lens on a 35mm camera, should look natural
    // Store the aspect ratio for later use
-   aspectRatio = (GLfloat) width / (GLfloat) height;
+   aspectRatio = (float) width / (float) height;
    saverParams.aspectRatio = aspectRatio;
-  
-   // replaced gluPerspective with glMultMatrixf cause it's deprecated in os x 10.9
-   // as gluPerspective took radians for the fov we need to calculate a little bit
-   // gluPerspective(FIELD_OF_VIEW, aspectRatio, CLIP_NEAR, CLIP_FAR);
-   glMultMatrixf(GLKMatrix4MakePerspective((FIELD_OF_VIEW*PI/180.0), aspectRatio, CLIP_NEAR, CLIP_FAR).m);
-   CheckGLError("resizeGL","gluPerspective(FIELD_OF_VIEW)");
-   // Go back to manipulating the model (objects)
-   glMatrixMode(GL_MODELVIEW);
-   CheckGLError("resizeGL","glMatrixMode(GL_MODELVIEW)");
-   glLoadIdentity();
-   CheckGLError("resizeGL","glLoadIdentity");
 }
 
-- (void)drawGL
+- (void)drawMetal
 {
-GLuint tex;
-NSEnumerator *e;
-MatrixStrip *strip;
-
-   if (glview == nil) {
-      LogError("drawGL", "Screensaver called drawGL called before NSOpenGLView initialized. This should not happen.");
+   if (metalView == nil) {
+      LogError("drawMetal", "Screensaver called drawMetal before the Metal view initialized. This should not happen.");
       return;
+   }
+   // Black-screen fix: per-frame geometry self-heal.  The host's frame
+   // delivery varies by activation
+   // path — some hand us the real frame at init (the initWithFrame: seed
+   // works), others hand us a ZERO frame and set it later, and a resize that
+   // lands during super-init is dropped by the metalView==nil guard.  From
+   // now on, whenever the LIVE bounds are a real size, re-sync metalView's
+   // frame and aspectRatio from them here, so the first frame that CAN
+   // render always does — no matter what the host did.  The aspect
+   // comparison uses the same (int)-truncated ratio resizeMetal: stores, so
+   // a healed state compares exactly equal and this is a no-op (a NaN or
+   // stale aspectRatio compares unequal and re-heals).
+   NSSize liveBounds = [self bounds].size;
+   if (liveBounds.width > 0.0 && liveBounds.height > 0.0) {
+      if (!NSEqualSizes(liveBounds, [metalView frame].size)) {
+         [metalView setFrameSize:liveBounds];
+      }
+      if (aspectRatio != (float)(int)liveBounds.width / (float)(int)liveBounds.height) {
+         [self resizeMetal:(int)liveBounds.width :(int)liveBounds.height];
+      }
    }
    if (matrixGlyphs == nil) {
       // Unfortunately the OS calling "draw frame" before "initialize screensaver" happens quite a lot,
        // and shouldn't be reported as an error
       return;
    }
-   [[glview openGLContext] makeCurrentContext];
-   glClearColor(0.0, 0.0, 0.0, 0.0);
-   CheckGLError("drawGL","glClearColor(0.0, 0.0, 0.0, 0.0)");
-   glClear(GL_COLOR_BUFFER_BIT);
-   CheckGLError("drawGL","glClear(GL_COLOR_BUFFER_BIT)");
-   if (matrixStrips == nil) {
-      // I guess we didn't get around to it yet
-       return;
+   // renderFrame clears (0,0,0,0) internally (manual render pass descriptor),
+   // so the explicit clear is inherent.  A nil matrixStrips is passed
+   // straight through: renderFrame still clears + presents.
+   //
+   // Metal nil-texture guard (the GL path's glIsTexture "someone stole our
+   // texture" check): the engine samples engine.glyphTexture; if the atlas
+   // failed to load, the engine's encodeStrips nil-glyphTexture guard refuses
+   // the draw.  Log here too so the failure is attributable to MatrixView's
+   // draw path.  We do NOT return — renderFrame still clears + presents
+   // (black), like the GL path continued after its glIsTexture LogError.
+   if (matrixGlyphs.texture == nil) {
+      LogError("drawMetal", "Glyph texture is nil — the engine will refuse to draw (mirror of the GL glIsTexture check).");
    }
-   // Bind the texture we loaded
-   tex = [matrixGlyphs GLtexture];
-   if (!glIsTexture(tex)) {
-      LogError("drawGL", "Someone stole our texture, call the OpenGL texture police.");
-   }
-   CheckGLError("drawGL","glIsTexture");
-   glBindTexture(GL_TEXTURE_2D, tex);
-   CheckGLError("drawGL","glBindTexture");
-   // Draw all the strips by asking them to draw themselves
-   e = [matrixStrips objectEnumerator];
-   while (strip = [e nextObject]) {
-      [strip drawSelf];
-   }  
-   glFlush();
-   CheckGLError("drawGL","glFlush");
+   // Draw all the strips: the engine consumes the strips' packed arrays in
+   // ARRAY order (painter's, far-to-near).  renderFrame presents (commit).
+   [self renderStrips:matrixStrips];
+}
+
+// The shared per-frame render helper.  Builds the MVP verbatim from
+// GLKMatrix4MakePerspective (GLKit column-major == MSL float4x4 column-major;
+// the engine uploads .m verbatim as a 64-byte MTLBuffer) and hands the fog
+// params to the Metal view's renderFrame.  Used by drawMetal (full frame) and
+// the clear-only paths (startAnimation pre-clear, blanking) with nil strips.
+- (void)renderStrips:(NSArray <MatrixStrip *> * _Nullable)strips
+{
+   // Projection onto identity modelview (the GL path pushed this onto the
+   // identity modelview once; Metal rebuilds it per frame).  GLKit's
+   // column-major layout matches MSL float4x4, so .m uploads verbatim.
+   GLKMatrix4 projection = GLKMatrix4MakePerspective((FIELD_OF_VIEW*PI/180.0), aspectRatio, CLIP_NEAR, CLIP_FAR);
+   // Fog gating: fogEnabled = (fogDensity != 0).  GL_FOG_DENSITY is INERT
+   // under GL_LINEAR — the slider's only visual effect is enable/disable at
+   // density==0; do NOT push density (faithful).  Fog start/end: CLIP_NEAR /
+   // CLIP_FAR*1.2.  fogDistanceMode 0 = -z_eye (default; the mode
+   // discriminator is pinned empirically by MetalRenderEngineTests).
+   BOOL fogEnabled = (saverParams.fogDensity != 0.0);
+   [metalView renderFrameWithStrips:strips
+                                mvp:projection.m
+                           fogStart:CLIP_NEAR
+                             fogEnd:CLIP_FAR*1.2
+                         fogEnabled:fogEnabled
+                   fogDistanceMode:0];
 }
 
 /// SECTION THREE
@@ -506,6 +617,10 @@ MatrixStrip *strip;
    [[NSNotificationCenter defaultCenter]
       removeObserver:self
                 name:PREFS_NOTIFICATION
+              object:nil];
+   [[NSNotificationCenter defaultCenter]
+      removeObserver:self
+                name:NSApplicationDidChangeScreenParametersNotification
               object:nil];
 }
 @end
