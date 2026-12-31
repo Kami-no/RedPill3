@@ -454,6 +454,35 @@ static void writeProbeQuad(MatrixStrip *s, int c,
                    @"MVP uploaded VERBATIM (GLKit column-major == MSL float4x4; no transpose)");
 }
 
+// The MVP lives in a ring of 3 sets, rotated per frame — a single persistent
+// buffer raced the GPU's reads of in-flight frames N-1/N-2 (CAMetalLayer
+// default maximumDrawableCount 3).  Three consecutive encodes must land in
+// three DISTINCT sets, and the fourth must wrap to the first.
+- (void) testMvpBufferRotatesPerFrame {
+    MetalRenderEngine *engine = [MetalRenderEngineTests sharedEngine];
+    XCTAssertNotNil(engine, @"engine");
+    id<MTLTexture> dummy = [self intensityTexture:(const unsigned char []){ 255 } count:1];
+    GLKMatrix4 mvp = GLKMatrix4MakePerspective(FIELD_OF_VIEW * PI / 180.0, 1.5,
+                                               CLIP_NEAR, CLIP_FAR);
+    id<MTLBuffer> seen[4] = {nil, nil, nil, nil};
+    for (int f = 0; f < 4; f++) {
+        [self renderProbeStrips:@[] texture:dummy mvp:mvp.m
+                       fogStart:CLIP_NEAR fogEnd:CLIP_FAR * 1.2 fogEnabled:NO
+                fogDistanceMode:0];
+        XCTAssertNotNil(engine.lastMvpBuffer, @"frame %d uploaded an MVP", f);
+        seen[f] = engine.lastMvpBuffer;
+        // Distinctness only holds for the first 3 frames; frame 4 wraps.
+        if (f < 3) {
+            for (int g = 0; g < f; g++) {
+                XCTAssertNotEqualObjects(seen[f], seen[g],
+                                         @"frames %d and %d must use distinct MVP sets", g, f);
+            }
+        }
+    }
+    XCTAssertEqualObjects(seen[3], seen[0],
+                          @"the 4th frame must wrap to set 0 (ring of 3)");
+}
+
 #pragma mark - GPU probes (offscreen BGRA8, identity MVP unless noted)
 //
 // Golden derivations (tolerances ±1-2/255 cover float->8-bit rounding —

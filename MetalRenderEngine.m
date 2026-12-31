@@ -10,11 +10,13 @@
 //  data now goes into ONE ring-buffer set (kMetalRingSets sets, rotated per
 //  frame) at per-strip offsets, the quad->triangle index pattern is ONE
 //  process-lifetime buffer (the pattern is identical for every strip — the
-//  indices are LOCAL to each strip's packed range), the MVP is a persistent
-//  64-byte buffer, and only the VISIBLE cell range is packed (the draw plan
-//  never references cells outside [lo..hi]).  The bytes the GPU sees are
-//  identical to the old path — same expansion, same verbatim copies, same
-//  draw ranges — only their lifecycle changed.
+//  indices are LOCAL to each strip's packed range), the MVP is a
+//  kMetalRingSets-set rotation of 64-byte buffers (one per in-flight frame,
+//  indexed by _mvpNext — a single persistent buffer raced the GPU's reads
+//  of frames N-1/N-2), and only the VISIBLE cell range is packed (the draw
+//  plan never references cells outside [lo..hi]).  The bytes the GPU sees
+//  are identical to the old path — same expansion, same verbatim copies,
+//  same draw ranges — only their lifecycle changed.
 //
 
 #import "MetalRenderEngine.h"
@@ -203,7 +205,8 @@ static void packCellRange(const float *qa, const float *ca, const float *ta,
     NSUInteger _ringNext;                // next set to write this frame
     id<MTLBuffer> _indexPattern;         // process-lifetime quad->triangle pattern
     NSUInteger _indexQuads;              // quads the pattern holds
-    id<MTLBuffer> _mvpBuffer;            // persistent 64-byte MVP upload
+    id<MTLBuffer> _mvpBuffer[kMetalRingSets]; // 64-byte MVP upload ring
+    NSUInteger _mvpNext;                // next MVP set to write this frame
 }
 
 #pragma mark - Factory
@@ -400,20 +403,27 @@ static void packCellRange(const float *qa, const float *ca, const float *ta,
     [encoder setRenderPipelineState:_pipelineState];
     // MVP: upload GLKMatrix4MakePerspective(...).m VERBATIM (64 bytes).
     // GLKit column-major == MSL float4x4 column-major; the tests memcmp
-    // against a freshly built matrix, never hardcoded numbers.  Persistent
-    // buffer (the old path allocated one per frame); the lastMvpBuffer seam
-    // reads its contents after each encode.
-    if (_mvpBuffer == nil) {
-        _mvpBuffer = [_device newBufferWithLength:64
-                                          options:MTLResourceStorageModeShared];
-        if (_mvpBuffer == nil) {
-            LogError("encodeStrips", "MVP buffer allocation failed - frame skipped.");
-            return;
+    // against a freshly built matrix, never hardcoded numbers.  RING of
+    // kMetalRingSets buffers, rotated with the vertex ring (_ringNext): the
+    // old single persistent buffer was memcpy'd every frame while up to
+    // frames N-1/N-2 could still be in flight, racing the GPU's reads (the
+    // rotation makes set N%3 last written by frame N-3, safe).  The
+    // lastMvpBuffer seam reads the most recent set's contents.
+    for (NSUInteger i = 0; i < kMetalRingSets; i++) {
+        if (_mvpBuffer[i] == nil) {
+            _mvpBuffer[i] = [_device newBufferWithLength:64
+                                                 options:MTLResourceStorageModeShared];
+            if (_mvpBuffer[i] == nil) {
+                LogError("encodeStrips", "MVP buffer allocation failed - frame skipped.");
+                return;
+            }
         }
-        _lastMvpBuffer = _mvpBuffer;
     }
-    memcpy(_mvpBuffer.contents, mvp64, 64);
-    [encoder setVertexBuffer:_mvpBuffer offset:0 atIndex:MetalRenderBufferIndexMVP];
+    id<MTLBuffer> mvpBuffer = _mvpBuffer[_mvpNext];
+    _mvpNext = (_mvpNext + 1) % kMetalRingSets;
+    _lastMvpBuffer = mvpBuffer;
+    memcpy(mvpBuffer.contents, mvp64, 64);
+    [encoder setVertexBuffer:mvpBuffer offset:0 atIndex:MetalRenderBufferIndexMVP];
     // Fog scalars: {start, end, enabled, distanceMode} as one float4.  Set
     // on BOTH stages: the vertex stage needs the distance mode (it computes
     // the interpolated eye distance), the fragment stage needs start/end/

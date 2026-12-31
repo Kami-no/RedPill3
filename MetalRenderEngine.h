@@ -95,9 +95,9 @@ typedef NS_ENUM(NSUInteger, MetalRenderBufferIndex) {
 @property (nonatomic, strong, nullable) id<MTLTexture> glyphTexture;
 
 // TEST SEAM: the MTLBuffer the most recent encodeStrips: call uploaded the
-// MVP into — contents == the mvp64 argument verbatim (64 floats).  The MVP
-// test memcmps this against a freshly built GLKMatrix4MakePerspective,
-// never hardcoded numbers.
+// MVP into (one of the kMetalRingSets rotation sets — contents == the mvp64
+// argument verbatim, 64 floats).  The MVP test memcmps this against a
+// freshly built GLKMatrix4MakePerspective, never hardcoded numbers.
 @property (nonatomic, readonly, strong, nullable) id<MTLBuffer> lastMvpBuffer;
 
 // Factory: MTLCreateSystemDefaultDevice → newDefaultLibrary → fallback
